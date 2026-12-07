@@ -8,6 +8,7 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -61,16 +62,25 @@ class LibreSpeedClientTransportTest {
         }
     } }
 
-    @Test fun rejectedUploadHasNoValidThroughput() = withServer { base -> runBlocking {
-        val error = expectFailure<java.io.IOException> {
-            LibreSpeedClient().upload(server(base, upload = "/reject"), config(), System::nanoTime) { }
+    @Test fun rejectedUploadHasNoValidThroughputAndPreservesFixedRequestDetails() = withServer { base -> runBlocking {
+        val error = expectFailure<HttpStatusException> {
+            LibreSpeedClient().upload(server(base, upload = "/reject"), config(uploadBytes = 512), System::nanoTime) { }
         }
-        assertTrue(error.message?.contains("413") == true || error.message?.isNotBlank() == true)
+        assertEquals(413, error.statusCode)
+        assertEquals(512L, error.diagnostic?.requestContentLength)
+        assertEquals(null, error.diagnostic?.requestTransferEncoding)
     } }
 
-    @Test fun acceptedChunkedUploadProducesMeasuredThroughput() = withServer { base -> runBlocking {
-        val mbps = LibreSpeedClient().upload(server(base), config(), System::nanoTime) { }
+    @Test fun acceptedBoundedUploadProducesMeasuredThroughput() = withServer { base -> runBlocking {
+        val mbps = LibreSpeedClient().upload(server(base), config(phaseMillis = 100, uploadBytes = 512), System::nanoTime) { }
         assertTrue(mbps > 0.0)
+    } }
+
+    @Test fun uploadUsesBoundedFixedLengthBodiesInsteadOfChunkedStreaming() = withUploadHeaderServer { base, headers, requestBytes -> runBlocking {
+        LibreSpeedClient().upload(server(base), config(phaseMillis = 40, uploadBytes = 512), System::nanoTime) { }
+        assertEquals("512", headers.get()?.getFirst("Content-length"))
+        assertEquals(null, headers.get()?.getFirst("Transfer-encoding"))
+        assertTrue(requestBytes.get() >= 512)
     } }
 
     @Test fun cancellationDuringValidatorDoesNotComplete() = withServer { base -> runBlocking {
@@ -92,8 +102,8 @@ class LibreSpeedClientTransportTest {
         engine.close()
     } }
 
-    private fun config(timeout: Int = 500, phaseMillis: Long = 100, expectedResponseBytes: Long? = 100L * 1024L * 1024L) =
-        SpeedTestConfig(pingCount = 1, phaseDurationMillis = phaseMillis, sampleIntervalMillis = 20, timeoutMillis = timeout, expectedDownloadResponseBytes = expectedResponseBytes)
+    private fun config(timeout: Int = 500, phaseMillis: Long = 100, expectedResponseBytes: Long? = 100L * 1024L * 1024L, uploadBytes: Int = 512) =
+        SpeedTestConfig(pingCount = 1, phaseDurationMillis = phaseMillis, sampleIntervalMillis = 20, timeoutMillis = timeout, expectedDownloadResponseBytes = expectedResponseBytes, uploadRequestSizeBytes = uploadBytes)
 
     private fun server(base: String, ping: String = "/ok", download: String = "/download", upload: String = "/upload") =
         SpeedTestServer("local", "local", base, "$base$ping", "$base$download", "$base$upload", SpeedTestServerType.PRIVATE, SpeedTestProtocol.HTTP)
@@ -148,6 +158,26 @@ class LibreSpeedClientTransportTest {
         }
         http.start()
         try { block("http://127.0.0.1:${http.address.port}", requests) } finally { http.stop(0) }
+    }
+
+    private fun withUploadHeaderServer(block: (String, AtomicReference<com.sun.net.httpserver.Headers>, AtomicInteger) -> Unit) {
+        val headers = AtomicReference<com.sun.net.httpserver.Headers>()
+        val requestBytes = AtomicInteger()
+        val http = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        http.createContext("/upload") { exchange ->
+            headers.set(exchange.requestHeaders)
+            exchange.requestBody.use { input ->
+                val buffer = ByteArray(256)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    requestBytes.addAndGet(read)
+                }
+            }
+            exchange.respond(200)
+        }
+        http.start()
+        try { block("http://127.0.0.1:${http.address.port}", headers, requestBytes) } finally { http.stop(0) }
     }
 
     private fun HttpExchange.respond(code: Int) {

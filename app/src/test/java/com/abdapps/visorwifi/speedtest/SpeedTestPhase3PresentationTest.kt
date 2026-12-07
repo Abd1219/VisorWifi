@@ -2,7 +2,13 @@ package com.abdapps.visorwifi.speedtest
 
 import com.abdapps.visorwifi.AppScreen
 import com.abdapps.visorwifi.speedtest.config.NoApprovedSpeedTestServerSource
+import com.abdapps.visorwifi.speedtest.config.ClouviderAtlantaSpeedTestServerSource
+import com.abdapps.visorwifi.speedtest.domain.ServerValidationStatus
+import com.abdapps.visorwifi.speedtest.domain.SpeedTestProtocol
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestStatus
+import com.abdapps.visorwifi.speedtest.domain.HttpFailureDiagnostic
+import com.abdapps.visorwifi.speedtest.domain.HttpFailurePhase
+import com.abdapps.visorwifi.speedtest.domain.HttpErrorBodyState
 import com.abdapps.visorwifi.viewmodel.SpeedTestPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +26,42 @@ class SpeedTestPhase3PresentationTest {
 
     @Test fun noApprovedSourceLeavesRealMeasurementUnavailable() {
         assertEquals(null, NoApprovedSpeedTestServerSource.approvedServer())
+    }
+
+    @Test fun approvedClouviderSourceDeclaresOnlyAuthorizedHttpsEndpoints() {
+        val server = ClouviderAtlantaSpeedTestServerSource.approvedServer()
+
+        assertEquals("clouvider_atlanta", server.id)
+        assertEquals("Atlanta — Clouvider", server.name)
+        assertEquals("https://atl.speedtest.clouvider.net/backend/", server.baseUrl)
+        assertEquals("https://atl.speedtest.clouvider.net/backend/empty.php", server.pingUrl)
+        assertEquals("https://atl.speedtest.clouvider.net/backend/garbage.php", server.downloadUrl)
+        assertEquals("https://atl.speedtest.clouvider.net/backend/empty.php", server.uploadUrl)
+        assertEquals(SpeedTestProtocol.HTTPS, server.protocol)
+        assertEquals(ServerValidationStatus.NOT_VALIDATED, server.validationStatus)
+    }
+
+    @Test fun configuredServerEnablesStartAndRetainsProviderAttribution() {
+        assertTrue(SpeedTestPresentation.canStartTest(true, SpeedTestStatus.IDLE))
+        assertFalse(SpeedTestPresentation.canStartTest(false, SpeedTestStatus.IDLE))
+        assertFalse(SpeedTestPresentation.canStartTest(true, SpeedTestStatus.DOWNLOADING))
+        assertEquals("Servidor de pruebas proporcionado por Clouvider", SpeedTestPresentation.serverAttribution)
+        assertEquals("https://www.clouvider.com", SpeedTestPresentation.serverAttributionUrl)
+    }
+
+    @Test fun failedOrCancelledTestsDoNotPresentMeasurementsAsCompletedResults() {
+        assertFalse(SpeedTestPresentation.shouldShowResult(SpeedTestStatus.FAILED))
+        assertFalse(SpeedTestPresentation.shouldShowResult(SpeedTestStatus.CANCELLED))
+        assertTrue(SpeedTestPresentation.shouldShowResult(SpeedTestStatus.COMPLETED))
+    }
+
+    @Test fun httpDiagnosticIsAvailableOnlyWhenTheEnginePublishedOne() {
+        assertFalse(SpeedTestPresentation.canShowHttpDiagnostic(null))
+        assertTrue(SpeedTestPresentation.canShowHttpDiagnostic(HttpFailureDiagnostic(
+            HttpFailurePhase.UPLOADING, "POST", "https://example.test/empty.php", 413,
+            1, 1, "application/octet-stream", "chunked", null, emptyMap(),
+            null, HttpErrorBodyState.NOT_AVAILABLE, false
+        )))
     }
 
     @Test fun activeEnginePhasesAreTheOnlyCancellableStates() {

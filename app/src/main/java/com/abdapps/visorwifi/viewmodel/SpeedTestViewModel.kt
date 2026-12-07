@@ -3,7 +3,7 @@ package com.abdapps.visorwifi.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import com.abdapps.visorwifi.speedtest.config.NoApprovedSpeedTestServerSource
+import com.abdapps.visorwifi.speedtest.config.ClouviderAtlantaSpeedTestServerSource
 import com.abdapps.visorwifi.speedtest.config.SpeedTestServerSource
 import com.abdapps.visorwifi.speedtest.connectivity.ConnectivityChangeDetector
 import com.abdapps.visorwifi.speedtest.connectivity.ConnectivitySnapshotProvider
@@ -41,7 +41,7 @@ class EngineSpeedTestRunner(private val engine: SpeedTestEngine = SpeedTestEngin
 class SpeedTestViewModel(
     private val connectivityProvider: ConnectivitySnapshotProvider,
     private val runner: SpeedTestRunner = EngineSpeedTestRunner(),
-    private val serverSource: SpeedTestServerSource = NoApprovedSpeedTestServerSource
+    private val serverSource: SpeedTestServerSource = ClouviderAtlantaSpeedTestServerSource
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(
         SpeedTestUiState(
@@ -137,7 +137,7 @@ class SpeedTestViewModel(
 
 class SpeedTestViewModelFactory(
     private val connectivityProvider: ConnectivitySnapshotProvider,
-    private val serverSource: SpeedTestServerSource = NoApprovedSpeedTestServerSource
+    private val serverSource: SpeedTestServerSource = ClouviderAtlantaSpeedTestServerSource
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T =

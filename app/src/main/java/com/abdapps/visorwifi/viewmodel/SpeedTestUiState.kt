@@ -5,6 +5,7 @@ import com.abdapps.visorwifi.speedtest.connectivity.NetworkSnapshot
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestResult
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestSample
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestStatus
+import com.abdapps.visorwifi.speedtest.domain.HttpFailureDiagnostic
 
 data class SpeedTestUiState(
     val status: SpeedTestStatus = SpeedTestStatus.IDLE,
@@ -19,6 +20,9 @@ data class SpeedTestUiState(
 )
 
 object SpeedTestPresentation {
+    const val serverAttribution = "Servidor de pruebas proporcionado por Clouvider"
+    const val serverAttributionUrl = "https://www.clouvider.com"
+
     fun phaseLabel(status: SpeedTestStatus): String = when (status) {
         SpeedTestStatus.IDLE -> "Listo para medir"
         SpeedTestStatus.PREPARING -> "Preparando servidor..."
@@ -39,4 +43,11 @@ object SpeedTestPresentation {
         SpeedTestStatus.UPLOADING,
         SpeedTestStatus.FINALIZING
     )
+
+    fun canStartTest(isServerConfigured: Boolean, status: SpeedTestStatus): Boolean =
+        isServerConfigured && !isRunning(status)
+
+    fun shouldShowResult(status: SpeedTestStatus): Boolean = status == SpeedTestStatus.COMPLETED
+
+    fun canShowHttpDiagnostic(diagnostic: HttpFailureDiagnostic?): Boolean = diagnostic != null
 }

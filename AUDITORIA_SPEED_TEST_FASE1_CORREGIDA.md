@@ -94,7 +94,7 @@ La validación consume una solicitud `GET` vacía a `empty.php` o endpoint equiv
 
 ## Semántica de subida
 
-La subida genera un buffer reutilizable de 8 KiB, usa `Transfer-Encoding: chunked` mediante `setChunkedStreamingMode` y contabiliza únicamente bytes aceptados por `OutputStream.write` de la pila HTTP local. No afirma confirmación remota por byte.
+La implementación inicial generaba un buffer reutilizable de 8 KiB y usaba `Transfer-Encoding: chunked`. Desde Fase 4.2, la subida usa cuerpos fijos consecutivos de hasta 1 MiB con `Content-Length`, para evitar una solicitud chunked ilimitada. En ambos casos los bytes contados son bytes aceptados por `OutputStream.write` de la pila HTTP local y no afirman confirmación remota por byte.
 
 El 2xx final acredita que servidor/proxy aceptó la solicitud HTTP completa, pero no demuestra procesamiento aplicativo de cada byte. Un fallo de escritura, cierre, timeout o 4xx/5xx no produce `uploadMbps`; si la descarga previa fue válida se conserva como dato parcial, pero el estado global es `FAILED`.
 
@@ -104,7 +104,7 @@ La implementación conserva el contrato de LibreSpeed donde es posible:
 
 - Ping: GET a `empty.php` (2xx, normalmente cuerpo vacío).
 - Descarga: GET a `garbage.php` con `r` anti-caché y `ckSize=100`, valor aceptado por el backend oficial (MiB).
-- Upload: POST a `empty.php` y aceptación 2xx. El backend oficial acepta POST, pero un proxy o servidor de terceros puede rechazar transferencias chunked; se valida en la ejecución real, no se presume.
+- Upload: POST a `empty.php` con cuerpo fijo de hasta 1 MiB y aceptación 2xx. Un servidor o proxy puede aplicar límites o cerrar la conexión; se valida en la ejecución real y el fallo HTTP conserva un diagnóstico sanitizado.
 - Un flujo: se mantiene intencionalmente un único flujo; no pretende equivaler a la configuración multistream del worker web oficial.
 
 La prueba usa 10 s por defecto para cada fase. LibreSpeed recomienda al menos 5 s para descarga y 10 s para subida. No se modificaron esos valores.
@@ -126,8 +126,8 @@ Referencias: [documentación](https://github.com/librespeed/speedtest/blob/maste
 
 - ping HTTP 200 y error HTTP 500 contabilizado como fallo;
 - EOF después de bytes de descarga: `IncompleteDownloadException`, sin Mbps de descarga;
-- POST chunked aceptado (2xx) con throughput medido;
-- POST rechazado (413 / interrupción de escritura): sin throughput válido;
+- POST de longitud fija aceptado (2xx) con throughput medido;
+- POST de longitud fija rechazado (413 / interrupción de escritura): sin throughput válido y con detalles HTTP sanitizados;
 - cancelación durante validación HTTP bloqueada: resultado `CANCELLED`, nunca `COMPLETED`;
 - cancelación durante descarga bloqueada: resultado `CANCELLED`, nunca `COMPLETED`.
 - respuesta finita correcta que obliga a abrir varias solicitudes sucesivas hasta completar la ventana;
@@ -138,7 +138,7 @@ Referencias: [documentación](https://github.com/librespeed/speedtest/blob/maste
 ### C. Pendiente contra una instancia LibreSpeed propia
 
 - TLS con certificado válido e inválido.
-- Comportamiento de un servidor PHP/LibreSpeed real ante `Transfer-Encoding: chunked`.
+- Comportamiento de un servidor PHP/LibreSpeed real ante cargas fijas sucesivas con `Content-Length`.
 - Límites de tamaño de POST (incluido 413 real), compresión/intermediarios y cierre de socket real.
 - Duración sostenida de `garbage.php` para confirmar que 100 MiB cubre la ventana elegida en el hardware/red objetivo.
 - Cancelación precisamente en el microintervalo entre dos conexiones sucesivas; el código la verifica antes de cada ciclo, pero ese punto debe estresarse contra una instancia real.

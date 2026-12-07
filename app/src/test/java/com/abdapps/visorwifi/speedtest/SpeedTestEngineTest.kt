@@ -3,6 +3,7 @@ package com.abdapps.visorwifi.speedtest
 import com.abdapps.visorwifi.speedtest.domain.*
 import com.abdapps.visorwifi.speedtest.librespeed.LibreSpeedClient
 import com.abdapps.visorwifi.speedtest.librespeed.LibreSpeedServerValidator
+import com.abdapps.visorwifi.speedtest.librespeed.HttpStatusException
 import java.io.IOException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -44,6 +45,20 @@ class SpeedTestEngineTest {
         engine.close()
     }
 
+    @Test fun preservesHttpStatusAndPublishesFailurePhase() = runBlocking {
+        val engine = SpeedTestEngine(HttpFailingClient(), AcceptingValidator())
+        assertTrue(engine.start(server))
+        val result = engine.results.first()
+
+        assertEquals(SpeedTestStatus.FAILED, result.status)
+        assertEquals("Error durante UPLOADING: HTTP 413", result.error)
+        assertEquals(413, result.httpFailureDiagnostic?.statusCode)
+        assertEquals(HttpFailurePhase.UPLOADING, result.httpFailureDiagnostic?.phase)
+        assertEquals(null, result.downloadMbps)
+        assertEquals(null, result.uploadMbps)
+        engine.close()
+    }
+
     private open class FakeClient : LibreSpeedClient() {
         override suspend fun ping(server: SpeedTestServer, count: Int, timeoutMillis: Int, clockNanos: () -> Long) =
             ProbeSummary(listOf(10.0, 20.0), 2, 0)
@@ -58,6 +73,14 @@ class SpeedTestEngineTest {
     private class FailingClient : FakeClient() {
         override suspend fun download(server: SpeedTestServer, config: SpeedTestConfig, clockNanos: () -> Long, onSample: (SpeedTestSample) -> Unit): Double =
             throw IOException("HTTP response interrupted")
+    }
+    private class HttpFailingClient : FakeClient() {
+        override suspend fun download(server: SpeedTestServer, config: SpeedTestConfig, clockNanos: () -> Long, onSample: (SpeedTestSample) -> Unit): Double =
+            throw HttpStatusException(413, HttpFailureDiagnostic(
+                HttpFailurePhase.UPLOADING, "POST", "https://test.example/empty.php", 413,
+                512, 10, "application/octet-stream", "chunked", null, emptyMap(),
+                null, HttpErrorBodyState.NOT_AVAILABLE, false
+            ))
     }
     private class AcceptingValidator : LibreSpeedServerValidator() {
         override suspend fun requireAccessible(server: SpeedTestServer, client: LibreSpeedClient, timeoutMillis: Int) =

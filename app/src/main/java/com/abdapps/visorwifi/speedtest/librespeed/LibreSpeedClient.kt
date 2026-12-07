@@ -5,6 +5,8 @@ import com.abdapps.visorwifi.speedtest.domain.SpeedTestMetrics
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestSample
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestServer
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestStatus
+import com.abdapps.visorwifi.speedtest.domain.HttpFailureDiagnostic
+import com.abdapps.visorwifi.speedtest.domain.HttpFailurePhase
 import java.io.BufferedInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -16,9 +18,15 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.yield
 import kotlin.coroutines.coroutineContext
 
-/** Cliente HTTP streaming para los endpoints declarados de LibreSpeed. */
+/** Cliente HTTP para los endpoints declarados de LibreSpeed. */
 open class LibreSpeedClient {
     private val activeConnection = AtomicReference<HttpURLConnection?>(null)
+    @Volatile private var diagnosticPhase = HttpFailurePhase.VALIDATING
+    @Volatile private var _lastFailureDiagnostic: HttpFailureDiagnostic? = null
+    val lastFailureDiagnostic: HttpFailureDiagnostic? get() = _lastFailureDiagnostic
+
+    fun setDiagnosticPhase(phase: HttpFailurePhase) { diagnosticPhase = phase }
+    fun clearFailureDiagnostic() { _lastFailureDiagnostic = null }
 
     data class ProbeSummary(val latenciesMs: List<Double>, val successful: Int, val failed: Int) {
         companion object { fun empty() = ProbeSummary(emptyList(), 0, 0) }
@@ -89,53 +97,78 @@ open class LibreSpeedClient {
     }
 
     open suspend fun upload(server: SpeedTestServer, config: SpeedTestConfig, clockNanos: () -> Long, onSample: (SpeedTestSample) -> Unit): Double {
-        val connection = connection(server.uploadUrl, "POST", config.timeoutMillis).apply {
-            doOutput = true
-            setChunkedStreamingMode(DEFAULT_BUFFER_SIZE)
-            setRequestProperty("Content-Type", "application/octet-stream")
+        require(config.phaseDurationMillis > 0) { "phaseDurationMillis must be positive" }
+        require(config.uploadRequestSizeBytes in 1..(4 * 1024 * 1024)) {
+            "uploadRequestSizeBytes must be between 1 and 4194304"
         }
-        activeConnection.set(connection)
-        val start = clockNanos(); var lastSample = start; var bytes = 0L
-        try {
-            connection.outputStream.use { output ->
-                val buffer = ByteArray(DEFAULT_BUFFER_SIZE) { (it and 0xff).toByte() }
-                while (clockNanos() - start < config.phaseDurationMillis * 1_000_000) {
-                    coroutineContext.ensureActive()
-                    output.write(buffer)
-                    // write() means the JVM accepted bytes for the socket; not remote per-byte acknowledgement.
-                    bytes += buffer.size
-                    val now = clockNanos()
-                    if (now - lastSample >= config.sampleIntervalMillis * 1_000_000) {
-                        onSample(SpeedTestSample(now, SpeedTestStatus.UPLOADING, bytes, SpeedTestMetrics.megabitsPerSecond(bytes, now - start)))
-                        lastSample = now
-                    }
-                }
-                output.flush()
+        val targetNanos = config.phaseDurationMillis * 1_000_000
+        val payload = ByteArray(config.uploadRequestSizeBytes) { (it and 0xff).toByte() }
+        val writeBufferSize = minOf(DEFAULT_BUFFER_SIZE, payload.size)
+        var activeNanos = 0L
+        var lastSample = clockNanos()
+        var bytes = 0L
+        while (activeNanos < targetNanos) {
+            coroutineContext.ensureActive()
+            val connection = connection(server.uploadUrl, "POST", config.timeoutMillis).apply {
+                doOutput = true
+                setFixedLengthStreamingMode(payload.size)
+                setRequestProperty("Content-Type", "application/octet-stream")
             }
-            val code = connection.responseCode
-            if (code !in 200..299) throw HttpStatusException(code)
-            connection.inputStream.close()
-        } finally {
-            activeConnection.compareAndSet(connection, null)
-            connection.disconnect()
+            activeConnection.set(connection)
+            val requestStart = clockNanos()
+            try {
+                connection.outputStream.use { output ->
+                    var offset = 0
+                    while (offset < payload.size) {
+                        coroutineContext.ensureActive()
+                        val count = minOf(writeBufferSize, payload.size - offset)
+                        output.write(payload, offset, count)
+                        // write() means the JVM accepted bytes for the socket; not remote per-byte acknowledgement.
+                        offset += count
+                        bytes += count
+                        val now = clockNanos()
+                        val elapsed = activeNanos + (now - requestStart)
+                        if (now - lastSample >= config.sampleIntervalMillis * 1_000_000) {
+                            onSample(SpeedTestSample(now, SpeedTestStatus.UPLOADING, bytes, SpeedTestMetrics.megabitsPerSecond(bytes, elapsed)))
+                            lastSample = now
+                        }
+                    }
+                    output.flush()
+                }
+                val code = connection.responseCode
+                if (code !in 200..299) throw httpStatusException(
+                    connection, "POST", server.uploadUrl, bytes, requestStart,
+                    "application/octet-stream", null, payload.size.toLong()
+                )
+                connection.inputStream.close()
+            } finally {
+                activeConnection.compareAndSet(connection, null)
+                connection.disconnect()
+            }
+            activeNanos += clockNanos() - requestStart
         }
-        val elapsed = clockNanos() - start
+        val elapsed = activeNanos
         if (bytes == 0L) throw IOException("No upload bytes were written")
         return SpeedTestMetrics.megabitsPerSecond(bytes, elapsed) ?: throw IOException("Invalid upload duration")
     }
 
     fun cancelActiveRequest() { activeConnection.getAndSet(null)?.disconnect() }
 
-    protected fun execute(url: String, method: String, timeoutMillis: Int): InputStream = connection(url, method, timeoutMillis).let { connection ->
+    protected fun execute(url: String, method: String, timeoutMillis: Int): InputStream {
+        val startedAt = System.nanoTime()
+        return connection(url, method, timeoutMillis).let { connection ->
         activeConnection.set(connection)
         try {
             val code = connection.responseCode
-            if (code !in 200..299) throw HttpStatusException(code)
+            if (code !in 200..299) throw httpStatusException(
+                connection, method, url, 0L, startedAt, null, null, null
+            )
             DisconnectingInputStream(connection.inputStream, connection)
         } catch (e: Exception) {
             activeConnection.compareAndSet(connection, null)
             connection.disconnect()
             throw e
+        }
         }
     }
 
@@ -144,6 +177,33 @@ open class LibreSpeedClient {
             requestMethod = method; connectTimeout = timeoutMillis; readTimeout = timeoutMillis
             instanceFollowRedirects = false; useCaches = false; setRequestProperty("Cache-Control", "no-cache")
         }
+
+    private fun httpStatusException(
+        connection: HttpURLConnection,
+        method: String,
+        endpoint: String,
+        locallyWrittenBytes: Long,
+        startedAtNanos: Long,
+        contentType: String?,
+        transferEncoding: String?,
+        contentLength: Long?
+    ): HttpStatusException {
+        val diagnostic = HttpFailureDiagnosticCapture.capture(
+            phase = diagnosticPhase,
+            method = method,
+            endpoint = endpoint,
+            statusCode = connection.responseCode,
+            locallyWrittenBytes = locallyWrittenBytes,
+            elapsedMillis = (System.nanoTime() - startedAtNanos) / 1_000_000,
+            requestContentType = contentType,
+            requestTransferEncoding = transferEncoding,
+            requestContentLength = contentLength,
+            responseHeaders = connection.headerFields,
+            errorStream = { connection.errorStream }
+        )
+        _lastFailureDiagnostic = diagnostic
+        return HttpStatusException(diagnostic.statusCode, diagnostic)
+    }
 
     private fun cacheBustedDownloadUrl(url: String, chunkSizeMiB: Int): String =
         url + if ('?' in url) "&" else "?" + "r=${System.nanoTime()}&ckSize=$chunkSizeMiB"
@@ -158,7 +218,10 @@ open class LibreSpeedClient {
     }
 }
 
-class HttpStatusException(val statusCode: Int) : IOException("HTTP $statusCode")
+class HttpStatusException(
+    val statusCode: Int,
+    val diagnostic: HttpFailureDiagnostic? = null
+) : IOException("HTTP $statusCode")
 
 /** The response ended before the configured measurement window; bytes are diagnostic only. */
 class IncompleteDownloadException(val bytesReceived: Long, val elapsedNanos: Long) :

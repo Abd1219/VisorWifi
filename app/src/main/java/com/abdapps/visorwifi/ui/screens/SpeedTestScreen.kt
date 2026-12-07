@@ -1,6 +1,7 @@
 package com.abdapps.visorwifi.ui.screens
 
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,11 +19,15 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -35,6 +40,7 @@ import com.abdapps.visorwifi.speedtest.connectivity.NetworkTransport
 import com.abdapps.visorwifi.speedtest.connectivity.WifiInfoAvailability
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestResult
 import com.abdapps.visorwifi.speedtest.domain.SpeedTestStatus
+import com.abdapps.visorwifi.speedtest.domain.HttpFailureDiagnostic
 import com.abdapps.visorwifi.ui.theme.VisorBorder
 import com.abdapps.visorwifi.ui.theme.VisorError
 import com.abdapps.visorwifi.ui.theme.VisorHealthy
@@ -54,6 +60,7 @@ fun SpeedTestScreen(viewModel: SpeedTestViewModel, modifier: Modifier = Modifier
     DisposableEffect(Unit) { onDispose { viewModel.onScreenHidden() } }
 
     val running = SpeedTestPresentation.isRunning(state.status)
+    val uriHandler = LocalUriHandler.current
     Column(
         modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -72,17 +79,30 @@ fun SpeedTestScreen(viewModel: SpeedTestViewModel, modifier: Modifier = Modifier
                 if (!state.isServerConfigured) {
                     Text("Servidor no configurado. La prueba real no está disponible", modifier = Modifier.padding(top = 8.dp), color = VisorTextMuted, fontSize = 12.sp)
                 }
+                if (state.isServerConfigured) {
+                    Text(
+                        SpeedTestPresentation.serverAttribution,
+                        modifier = Modifier.padding(top = 8.dp).clickable {
+                            uriHandler.openUri(SpeedTestPresentation.serverAttributionUrl)
+                        },
+                        color = VisorTextMuted,
+                        fontSize = 12.sp
+                    )
+                }
                 Button(
                     modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
                     onClick = { if (running) viewModel.cancelTest() else viewModel.startTest() },
-                    enabled = running || state.isServerConfigured,
+                    enabled = running || SpeedTestPresentation.canStartTest(state.isServerConfigured, state.status),
                     colors = ButtonDefaults.buttonColors(containerColor = if (running) VisorError else VisorPrimary, contentColor = if (running) androidx.compose.ui.graphics.Color.White else androidx.compose.ui.graphics.Color.Black),
                     shape = RoundedCornerShape(10.dp)
                 ) { Text(if (running) "CANCELAR PRUEBA" else "INICIAR PRUEBA", fontWeight = FontWeight.Black) }
                 state.message?.let { Text(it, modifier = Modifier.padding(top = 10.dp), color = VisorTextMuted, fontSize = 12.sp) }
             }
         }
-        ResultCard(state.result)
+        ResultCard(
+            result = state.result?.takeIf { SpeedTestPresentation.shouldShowResult(it.status) },
+            diagnostic = state.result?.httpFailureDiagnostic
+        )
         if (state.connectivityChanges.isNotEmpty()) ConnectivityWarningCard(state.connectivityChanges)
     }
 }
@@ -106,7 +126,8 @@ fun SpeedTestScreen(viewModel: SpeedTestViewModel, modifier: Modifier = Modifier
     }
 }
 
-@Composable private fun ResultCard(result: SpeedTestResult?) {
+@Composable private fun ResultCard(result: SpeedTestResult?, diagnostic: HttpFailureDiagnostic?) {
+    var showDiagnostic by remember(diagnostic) { androidx.compose.runtime.mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = VisorSurface)) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text("RESULTADOS HTTP", color = VisorSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -120,7 +141,32 @@ fun SpeedTestScreen(viewModel: SpeedTestViewModel, modifier: Modifier = Modifier
                 Metric("JITTER HTTP", result?.jitterMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "N/D")
             }
             result?.server?.let { Text("Servidor: ${it.name}", modifier = Modifier.padding(top = 10.dp), color = VisorTextMuted, fontSize = 11.sp) }
+            if (SpeedTestPresentation.canShowHttpDiagnostic(diagnostic)) {
+                TextButton(onClick = { showDiagnostic = !showDiagnostic }, modifier = Modifier.padding(top = 8.dp)) {
+                    Text(if (showDiagnostic) "OCULTAR DIAGNÓSTICO HTTP" else "VER DIAGNÓSTICO HTTP", fontSize = 11.sp)
+                }
+                if (showDiagnostic) HttpDiagnosticDetails(diagnostic!!)
+            }
         }
+    }
+}
+
+@Composable private fun HttpDiagnosticDetails(diagnostic: HttpFailureDiagnostic) {
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("DIAGNÓSTICO HTTP LOCAL", color = VisorSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        DetailRow("Fase", diagnostic.phase.name)
+        DetailRow("Método", diagnostic.method)
+        DetailRow("Endpoint", diagnostic.sanitizedEndpoint)
+        DetailRow("Código HTTP", diagnostic.statusCode.toString())
+        DetailRow("Bytes escritos localmente", "${diagnostic.locallyWrittenBytes} (no confirma recepción remota)")
+        DetailRow("Content-Type", diagnostic.requestContentType ?: "No disponible")
+        DetailRow("Transfer-Encoding", diagnostic.requestTransferEncoding ?: "No disponible")
+        DetailRow("Content-Length", diagnostic.requestContentLength?.toString() ?: "No establecido")
+        DetailRow("Cuerpo de error", diagnostic.errorBodyState.name)
+        diagnostic.errorBody?.let { Text(it, color = VisorTextMuted, fontSize = 11.sp) }
+        Text("Headers permitidos", color = VisorTextMuted, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        if (diagnostic.responseHeaders.isEmpty()) Text("No disponibles", color = VisorTextMuted, fontSize = 11.sp)
+        diagnostic.responseHeaders.forEach { (name, value) -> DetailRow(name, value) }
     }
 }
 

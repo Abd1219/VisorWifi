@@ -16,5 +16,6 @@ data class SpeedTestResult(
     val failedProbes: Int,
     val status: SpeedTestStatus,
     val error: String? = null,
-    val cancellationReason: String? = null
+    val cancellationReason: String? = null,
+    val httpFailureDiagnostic: HttpFailureDiagnostic? = null
 )

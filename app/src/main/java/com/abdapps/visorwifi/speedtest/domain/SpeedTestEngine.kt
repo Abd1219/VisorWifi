@@ -2,6 +2,7 @@ package com.abdapps.visorwifi.speedtest.domain
 
 import com.abdapps.visorwifi.speedtest.librespeed.LibreSpeedClient
 import com.abdapps.visorwifi.speedtest.librespeed.LibreSpeedServerValidator
+import com.abdapps.visorwifi.speedtest.librespeed.HttpStatusException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -27,7 +28,12 @@ data class SpeedTestConfig(
     /** `garbage.php` chunk count. The official backend emits this many 1 MiB chunks. */
     val downloadChunkSizeMiB: Int = 100,
     /** Known completed-body size. Null means EOF cannot prove a custom endpoint completed normally. */
-    val expectedDownloadResponseBytes: Long? = 100L * 1024L * 1024L
+    val expectedDownloadResponseBytes: Long? = 100L * 1024L * 1024L,
+    /**
+     * Bounded body for each upload POST. 1 MiB remains within the common 1 MiB
+     * reverse-proxy limit and avoids an unbounded chunked request.
+     */
+    val uploadRequestSizeBytes: Int = 1024 * 1024
 )
 
 /**
@@ -65,14 +71,20 @@ class SpeedTestEngine(
             var upload: Double? = null
             var terminal = SpeedTestStatus.FAILED
             var error: String? = null
+            var httpFailureDiagnostic: HttpFailureDiagnostic? = null
             try {
+                client.clearFailureDiagnostic()
                 changeStatus(SpeedTestStatus.PREPARING)
+                client.setDiagnosticPhase(HttpFailurePhase.VALIDATING)
                 testedServer = validator.requireAccessible(server, client, config.timeoutMillis)
                 changeStatus(SpeedTestStatus.PINGING)
+                client.setDiagnosticPhase(HttpFailurePhase.PING)
                 probes = client.ping(testedServer, config.pingCount, config.timeoutMillis, clockNanos)
                 changeStatus(SpeedTestStatus.DOWNLOADING)
+                client.setDiagnosticPhase(HttpFailurePhase.DOWNLOADING)
                 download = client.download(testedServer, config, clockNanos) { _samples.tryEmit(it) }
                 changeStatus(SpeedTestStatus.UPLOADING)
+                client.setDiagnosticPhase(HttpFailurePhase.UPLOADING)
                 upload = client.upload(testedServer, config, clockNanos) { _samples.tryEmit(it) }
                 changeStatus(SpeedTestStatus.FINALIZING)
                 testedServer = testedServer.copy(validationStatus = ServerValidationStatus.COMPATIBLE)
@@ -80,7 +92,11 @@ class SpeedTestEngine(
             } catch (e: CancellationException) {
                 terminal = SpeedTestStatus.CANCELLED
             } catch (e: Exception) {
-                error = e.message ?: e.javaClass.simpleName
+                httpFailureDiagnostic = (e as? HttpStatusException)?.diagnostic
+                    ?: client.lastFailureDiagnostic?.takeIf {
+                        e.message == "LibreSpeed ping endpoint is unavailable"
+                    }
+                error = httpFailureDiagnostic?.userMessage() ?: e.message ?: e.javaClass.simpleName
                 if (testedServer.validationStatus == ServerValidationStatus.NOT_VALIDATED) {
                     testedServer = testedServer.copy(validationStatus = ServerValidationStatus.VALIDATION_ERROR)
                 }
@@ -92,7 +108,8 @@ class SpeedTestEngine(
                     id, startedAt, wallClockMillis(), testedServer, download, upload,
                     probes.latenciesMs.minOrNull(), probes.latenciesMs.averageOrNull(), probes.latenciesMs.maxOrNull(),
                     SpeedTestMetrics.jitterMillis(probes.latenciesMs), probes.successful, probes.failed,
-                    terminal, error, if (terminal == SpeedTestStatus.CANCELLED) cancellationReason else null
+                    terminal, error, if (terminal == SpeedTestStatus.CANCELLED) cancellationReason else null,
+                    httpFailureDiagnostic
                 )
                 changeStatus(terminal)
                 _results.emit(result)
